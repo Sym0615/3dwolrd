@@ -119,6 +119,8 @@ class AlohaPackedPCDataset(Dataset):
 
     def _h(self, ei):
         if ei not in self._handles:
+            if len(self._handles) >= 8:  # cap per worker: every touched camera video holds an AV decoder (tens of MB)
+                self._handles.pop(next(iter(self._handles))).close()
             self._handles[ei] = h5video.File(self.files[ei], "r")
         return self._handles[ei]
 

@@ -40,11 +40,14 @@ class Frames:
         """Render and depth targets of packed episodes. Everything comes from the episode file; ``gripper=False`` leaves the
         gripper masks out (minimal recipe)."""
         self.files, self.device, self.gripper = list(files), device, gripper
-        self.h5 = {}
+        self.h5 = OrderedDict()
+        self.h5_cap = 16  # open episode handles: every touched camera video holds an AV decoder (tens of MB)
         self.render_cache, self.depth_cache = (LRU(self.read_render, 256), LRU(self.read_depth, 16))
 
     def file(self, fi):
         if fi not in self.h5:
+            if len(self.h5) >= self.h5_cap:
+                self.h5.popitem(last=False)[1].close()
             self.h5[fi] = h5video.File(self.files[fi], "r")
         return self.h5[fi]
 

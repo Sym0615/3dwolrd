@@ -1,15 +1,19 @@
 import argparse
 import json
+import os
 import random
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import lpips
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from datasets.aloha_packed import AlohaPackedPCDataset
@@ -166,7 +170,8 @@ def step(m, batch, train, seed_active, frames, epoch, chamfer, chamfer_rgb, hold
     m.features.pop("feat_2", None)
     xyz, rgb, obj = (batch[k].to(device, non_blocking=True) for k in ("xyz", "rgb", "is_rope"))
     B, N, _ = xyz.shape
-    frame, fi = int(batch["frame_idx"][0]), int(batch["file_idx"][0])
+    frames_b = [int(t) for t in batch["frame_idx"]]
+    files_b = [int(e) for e in batch["file_idx"]]
     if N >= N_POINTS:
         n = int(torch.randint(N_POINTS, min(N_POINTS, N) + 1, (1,)).item())
         idx = torch.randperm(N, device=device)[:n]
@@ -177,21 +182,46 @@ def step(m, batch, train, seed_active, frames, epoch, chamfer, chamfer_rgb, hold
     xyz_world = xyz * pstd + pmean
     tac = None
     xyz_enc, rgb_enc = xyz, rgb
-    tt = tactile_targets(frames.file(fi)) if m.tactile else None
-    if tt is not None and bool(tt["has_tac"]):
-        f = min(frame, len(tt["xyz"]) - 1)
-        tac_X, tac_S = torch.from_numpy(tt["xyz"][f].reshape(-1, 3)).to(device), torch.from_numpy(tt["sig"][f].reshape(-1)).to(
-            device
-        )
-        tac = tac_X, tac_S, torch.from_numpy(tt["xyz"][f]).to(device).float(), torch.from_numpy(tt["sig"][f]).to(device).float()
-        xi, si = tac_X, tac_S
-        active = tac_S > 0.05
-        if active.any():
-            xr = tac_X[active].repeat(3, 1)
-            xi = torch.cat([tac_X, xr + 0.0005 * torch.randn_like(xr)])
-            si = torch.cat([tac_S, tac_S[active].repeat(3)])
-        xyz_enc = torch.cat([xyz, ((xi - pmean) / pstd)[None].to(xyz.dtype)], 1)
-        rgb_enc = torch.cat([rgb, (fire_color(si) * 2 - 1)[None].to(rgb.dtype)], 1)
+    tac_list = []  # per sample: (tac_X, tac_S, tac_Xp, tac_Sp, xi_norm, si_color) or None
+    if m.tactile:
+        for b in range(B):
+            tt = tactile_targets(frames.file(files_b[b]))
+            if tt is not None and bool(tt["has_tac"]):
+                f = min(frames_b[b], len(tt["xyz"]) - 1)
+                tac_X, tac_S = torch.from_numpy(tt["xyz"][f].reshape(-1, 3)).to(device), torch.from_numpy(tt["sig"][f].reshape(-1)).to(
+                    device
+                )
+                tac = tac_X, tac_S, torch.from_numpy(tt["xyz"][f]).to(device).float(), torch.from_numpy(tt["sig"][f]).to(device).float()
+                xi, si = tac_X, tac_S
+                active = tac_S > 0.05
+                if active.any():
+                    xr = tac_X[active].repeat(3, 1)
+                    xi = torch.cat([tac_X, xr + 0.0005 * torch.randn_like(xr)])
+                    si = torch.cat([tac_S, tac_S[active].repeat(3)])
+                tac_list.append(tac + (((xi - pmean) / pstd).float(), (fire_color(si) * 2 - 1).float()))
+            else:
+                tac_list.append(None)
+    if any(t is not None for t in tac_list):
+        # pad every sample to the largest tactile count so the encoder input stays rectangular;
+        # padded points repeat that sample's own tactile points (the same augmentation as above)
+        tmax = max(t[4].shape[0] for t in tac_list)
+        pads_x, pads_c = [], []
+        for b, t in enumerate(tac_list):
+            if t is None:  # no tactile in this episode: pad with the scene's own points (statistically invisible)
+                sel = torch.randint(N, (tmax,), device=device)
+                pads_x.append(((xyz[b, sel] ).to(torch.float32)))
+                pads_c.append(rgb[b, sel].to(torch.float32))
+                continue
+            extra = tmax - t[4].shape[0]
+            if extra > 0:
+                sel = torch.randint(t[4].shape[0], (extra,), device=device)
+                pads_x.append(torch.cat([t[4], t[4][sel] + 0.0005 * torch.randn_like(t[4][sel])]))
+                pads_c.append(torch.cat([t[5], t[5][sel]]))
+            else:
+                pads_x.append(t[4])
+                pads_c.append(t[5])
+        xyz_enc = torch.cat([xyz, torch.stack(pads_x).to(xyz.dtype)], 1)
+        rgb_enc = torch.cat([rgb, torch.stack(pads_c).to(rgb.dtype)], 1)
     mean = encode(model, xyz_enc, rgb_enc, m.pos_mean, m.pos_std)
     z = mean + torch.randn_like(mean) * (torch.rand(1).item() * 0.03) if train else mean
     with torch.no_grad():
@@ -210,18 +240,27 @@ def step(m, batch, train, seed_active, frames, epoch, chamfer, chamfer_rgb, hold
     )
     robot_core, robot_valid = [], []
     if m.full:  # robot and gripper voxel labels stored in the episode
-        labels = load_frame(frames.file(fi), frame, model.grid_shapes, bmin, bmax, device)
-        gripper_grids = expand_gripper_grids(labels["gripper"], 6)
-        for level, (r, o, occ) in enumerate(zip(labels["robot"], object_grids, occ_targets)):
-            heights = bmin[2] + torch.arange(r.shape[-3], device=device) * (bmax[2] - bmin[2]) / r.shape[-3]
-            halo = (6 * model.grid_shapes[level][0] + nx - 1) // nx
-            res = resolve_robot_labels(
-                r, o, occ > 0.5, object_halo_vox=0, robot_halo_vox=halo, table_cells=(heights <= -0.06)[None, None, :, None, None]
-            )
-            robot_core.append(res[0])
-            robot_valid.append(res[1])
+        per_core = [[] for _ in model.grid_shapes]
+        per_valid = [[] for _ in model.grid_shapes]
+        per_grip = [[] for _ in model.grid_shapes]
+        heights = [bmin[2] + torch.arange(s[0], device=device) * (bmax[2] - bmin[2]) / s[0] for s in model.grid_shapes]
+        for b in range(B):
+            labels = load_frame(frames.file(files_b[b]), frames_b[b], model.grid_shapes, bmin, bmax, device)
+            grip = expand_gripper_grids(labels["gripper"], 6)
+            for level, (r, o, occ, g) in enumerate(zip(labels["robot"], object_grids, occ_targets, grip)):
+                halo = (6 * model.grid_shapes[level][0] + nx - 1) // nx
+                res = resolve_robot_labels(
+                    r, o[b : b + 1], occ[b : b + 1] > 0.5, object_halo_vox=0, robot_halo_vox=halo,
+                    table_cells=(heights[level] <= -0.06)[None, None, :, None, None],
+                )
+                per_core[level].append(res[0])
+                per_valid[level].append(res[1])
+                per_grip[level].append(g)
+        robot_core = [torch.cat(l, 0) for l in per_core]
+        robot_valid = [torch.cat(l, 0) for l in per_valid]
+        gripper_grids = [torch.cat(l, 0) for l in per_grip]
     else:  # no robot labels: the robot class is trained to stay empty, so every voxel is object or scene
-        gripper_grids = [torch.zeros((1, 1, s[2], s[1], s[0]), dtype=torch.bool, device=device) for s in model.grid_shapes]
+        gripper_grids = [torch.zeros((B, 1, s[2], s[1], s[0]), dtype=torch.bool, device=device) for s in model.grid_shapes]
         robot_core = [torch.zeros_like(g) for g in gripper_grids]
         robot_valid = [torch.ones_like(g) for g in gripper_grids]
     obj_grids = [(F.max_pool3d(o.float(), 3, 1, 1) > 0.5) for o in object_grids]
@@ -243,40 +282,50 @@ def step(m, batch, train, seed_active, frames, epoch, chamfer, chamfer_rgb, hold
         pw = ((t.numel() - t.sum()) / t.sum().clamp(min=1.0)).clamp(max=20.0)
         cloth = cloth + F.binary_cross_entropy_with_logits(logit, t, pos_weight=pw.expand_as(logit))
     loss = loss + 10.0 * cloth / levels
-    if tac is not None:
-        loss = loss + tactile_loss(m, out, tac, train, epoch)
+    feat_all = m.features.get("feat_2")
+    for b, tb in enumerate(tac_list):
+        if tb is not None:
+            m.features["feat_2"] = feat_all[b : b + 1]
+            loss = loss + tactile_loss(m, {k: v[b : b + 1] for k, v in out.items()}, tb[:4], train, epoch) / B
+    m.features["feat_2"] = feat_all
     carve = depth = render = torch.zeros((), device=device)
     if seed_active:
-        use_gt = train and torch.rand(1).item() < 0.5
-        seeds, seed_cls = select_class_seeds(
-            class_masks(
-                occ_logits[-1].detach(),
-                robot_logits[-1].detach(),
-                object_logits[-1].detach(),
-                cloth_dilate=1,
-                gt_cloth=object_grids[-1] if use_gt else None,
-                gt_robot=robot_core[-1] if use_gt else None,
-            ),
-            max_seeds=100000,
-        )
-        if seeds.shape[0] > 0:
-            vsize = (bmax - bmin) / torch.tensor([nx, ny, nz], device=device, dtype=bmin.dtype)
-            r1, r2 = m.head(m.features["feat_2"], seeds, bmin, vsize, seed_cls=seed_cls)
-            loss = loss + chamfer * seed_chamfer(
-                m, seeds, seed_cls, r1, r2, xyz_world, rgb, obj, obj_grids, gripper_grids, robot_core[-1], chamfer_rgb
+        for b in range(B):
+            use_gt = train and torch.rand(1).item() < 0.5
+            seeds, seed_cls = select_class_seeds(
+                class_masks(
+                    occ_logits[-1].detach()[b : b + 1],
+                    robot_logits[-1].detach()[b : b + 1],
+                    object_logits[-1].detach()[b : b + 1],
+                    cloth_dilate=1,
+                    gt_cloth=object_grids[-1][b : b + 1] if use_gt else None,
+                    gt_robot=robot_core[-1][b : b + 1] if use_gt else None,
+                ),
+                max_seeds=100000,
             )
-            rcams = frames.render(fi, frame)
-            dcams = frames.depth(fi, frame)
-            if train and hold:
-                rcams = [c for c in rcams if c["cid"] not in hold]
-                dcams = [c for c in dcams if c["cid"] not in hold]
-            fg = {
-                k: r2[k].reshape(-1, *s)
-                for k, s in dict(xyz=(3,), scale=(3,), opacity=(), rgb=(3,), quat=(4,), sh1=(3, 3)).items()
-                if k in r2
-            }
-            carve, depth, render = render_losses(m, fg, rcams, dcams)
-            loss = loss + 2.0 * carve + 2.0 * depth + 4.0 * render
+            if seeds.shape[0] > 0:
+                vsize = (bmax - bmin) / torch.tensor([nx, ny, nz], device=device, dtype=bmin.dtype)
+                m.features["feat_2"] = feat_all[b : b + 1]
+                r1, r2 = m.head(feat_all[b : b + 1], seeds, bmin, vsize, seed_cls=seed_cls)
+                loss = loss + chamfer * seed_chamfer(
+                    m, seeds, seed_cls, r1, r2, xyz_world[b : b + 1], rgb[b : b + 1], obj[b : b + 1],
+                    [g[b : b + 1] for g in obj_grids], [g[b : b + 1] for g in gripper_grids],
+                    robot_core[-1][b : b + 1], chamfer_rgb
+                ) / B
+                rcams = frames.render(files_b[b], frames_b[b])
+                dcams = frames.depth(files_b[b], frames_b[b])
+                if train and hold:
+                    rcams = [c for c in rcams if c["cid"] not in hold]
+                    dcams = [c for c in dcams if c["cid"] not in hold]
+                fg = {
+                    k: r2[k].reshape(-1, *s)
+                    for k, s in dict(xyz=(3,), scale=(3,), opacity=(), rgb=(3,), quat=(4,), sh1=(3, 3)).items()
+                    if k in r2
+                }
+                c_b, d_b, r_b = render_losses(m, fg, rcams, dcams)
+                carve, depth, render = carve + c_b / B, depth + d_b / B, render + r_b / B
+                loss = loss + (2.0 * c_b + 2.0 * d_b + 4.0 * r_b) / B
+    m.features["feat_2"] = feat_all
     mean2 = encode(model, xyz2, rgb2, m.pos_mean, m.pos_std)
     cons = (
         F.mse_loss(mean[occ_mask.expand_as(mean)], mean2[occ_mask.expand_as(mean2)])
@@ -287,34 +336,76 @@ def step(m, batch, train, seed_active, frames, epoch, chamfer, chamfer_rgb, hold
     return loss, float((loss - 2.0 * carve - 2.0 * depth - 4.0 * render).detach())
 
 
+def _reduce_grads_(m, params, n_ok):
+    """Sum every rank's gradients in one flat buffer and divide by the number of ranks that produced any. Every rank
+    joins the collective unconditionally (no deadlock when a sample lacks its tactile/seed terms: those ranks simply
+    contribute zeros), and afterwards all ranks hold identical averaged gradients — the exact batch gradient of the
+    ``n_ok`` successful samples, since every loss term is per-sample independent (GroupNorm, no BatchNorm)."""
+    if m.grad_flat is None:
+        m.grad_flat = torch.zeros(sum(p.numel() for p in params), device=m.device, dtype=torch.float32)
+    flat = m.grad_flat.zero_()
+    offs = 0
+    for p in params:
+        if p.grad is not None:
+            flat[offs : offs + p.numel()].copy_(p.grad.reshape(-1))
+        offs += p.numel()
+    dist.all_reduce(flat)
+    flat /= n_ok
+    offs = 0
+    for p in params:
+        if p.requires_grad:  # frozen params keep grad=None so the optimizer skips them exactly as in single-process runs
+            p.grad = flat[offs : offs + p.numel()].view_as(p)  # views: clip and step read the averaged buffer in place
+        offs += p.numel()
+
+
 def run_epoch(m, loader, frames, epoch, train, seed_active, vae_eval, chamfer, chamfer_rgb, hold, n_iters):
     (m.model.eval if vae_eval or not train else m.model.train)()
     (m.head.train if train else m.head.eval)()
+    if train and m.train_sampler is not None:
+        m.train_sampler.set_epoch(epoch)
     pool = ThreadPoolExecutor(max_workers=1)
     it, total, n = iter(loader), 0.0, 0
-    for _ in range(n_iters):
+    t_start = time.time()
+    params = [p for g in m.optimizer.param_groups for p in g["params"]]
+    for i_ in range(n_iters):
         try:
             batch = next(it)
         except StopIteration:
             it = iter(loader)
             batch = next(it)
-        pool.submit(frames.warm, int(batch["file_idx"][0]), int(batch["frame_idx"][0]))
+        for fb_, fr_ in zip(batch["file_idx"], batch["frame_idx"]):
+            pool.submit(frames.warm, int(fb_), int(fr_))
         with torch.enable_grad() if train else torch.no_grad():
             loss, core = step(m, batch, train, seed_active, frames, epoch, chamfer, chamfer_rgb, hold)
             total, n = total + core, n + 1
             if train:
                 m.optimizer.zero_grad(set_to_none=True)
-                if not bool(torch.isfinite(loss.detach())):
-                    continue
-                loss.backward()
-                params = [p for g in m.optimizer.param_groups for p in g["params"]]
-                if not bool(torch.isfinite(torch.nn.utils.clip_grad_norm_(params, 10.0))):
+                ok = bool(torch.isfinite(loss.detach()))
+                if ok:
+                    loss.backward()
+                n_ok = int(ok)
+                if m.world > 1:
+                    cnt = torch.tensor([1.0 if ok else 0.0], device=m.device)
+                    dist.all_reduce(cnt)  # ranks with a non-finite sample stay in lockstep through the collectives
+                    n_ok = int(cnt.item())
+                    if n_ok > 0:
+                        _reduce_grads_(m, params, n_ok)
+                if n_ok == 0 or not bool(torch.isfinite(torch.nn.utils.clip_grad_norm_(params, 10.0))):
                     m.optimizer.zero_grad(set_to_none=True)
-                    continue
+                    continue  # identical decision on every rank: the reduced grads are bit-identical
                 m.optimizer.step()
+        if (i_ + 1) % 20 == 0 and m.rank == 0:
+            print(
+                f"  [it {i_ + 1}/{n_iters}] {(time.time() - t_start) / (i_ + 1) * 1000:.0f} ms/iter, loss {total / n:.3f}",
+                flush=True,
+            )
     pool.shutdown(wait=True)
     if train:
         m.scheduler.step()
+    if m.world > 1:  # report and validate on the global mean, so best-val selection is world-size independent
+        t = torch.tensor([total, float(n)], device=m.device)
+        dist.all_reduce(t)
+        total, n = (t[0].item(), int(t[1].item()))
     return total / max(n, 1)
 
 
@@ -344,16 +435,25 @@ def main():
     p.add_argument("--min-lr", type=float, default=1e-5)
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--batch-size", type=int, default=1, help="samples per rank; the global batch is this x WORLD_SIZE")
     p.add_argument("--norm-params", default=None)
     p.add_argument("--resume", default=None)
     p.add_argument("--seed", type=int, default=None)
     a = p.parse_args()
+    rank, world, local_rank = (int(os.environ.get(k, d)) for k, d in (("RANK", 0), ("WORLD_SIZE", 1), ("LOCAL_RANK", 0)))
+    if world > 1:  # launched with torchrun; a plain `python scripts/train_vae.py ...` stays single-process
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group("nccl")
+        if a.seed is None:
+            shared = [random.randint(0, 2**31 - 1) if rank == 0 else 0]
+            dist.broadcast_object_list(shared, src=0)  # one seed for all ranks: identical model/bank init
+            a.seed = shared[0]
     if a.seed is not None:
         random.seed(a.seed)
         np.random.seed(a.seed)
         torch.manual_seed(a.seed)
     T = TASKS[a.task]
-    device = "cuda"
+    device = "cuda" if world == 1 else f"cuda:{local_rank}"
     out = Path(a.out_dir)
     (out / "checkpoints").mkdir(parents=True, exist_ok=True)
     roots = [f"{a.data_root}/{d}" for d in (a.datasets or T["datasets"])]
@@ -365,11 +465,17 @@ def main():
         d = np.load(norm)
         pos_mean, pos_std = d["pos_mean"], d["pos_std"]
     else:
-        pos_mean, pos_std = train_ds.compute_norm_params()
-        np.savez(out / "norm_params.npz", pos_mean=pos_mean, pos_std=pos_std)
+        pos_mean, pos_std = train_ds.compute_norm_params()  # fixed-seed estimator: identical on every rank
+        if rank == 0:
+            np.savez(out / "norm_params.npz", pos_mean=pos_mean, pos_std=pos_std)
     train_ds.pos_mean, train_ds.pos_std = val_ds.pos_mean, val_ds.pos_std = pos_mean, pos_std
-    train_loader = DataLoader(train_ds, batch_size=1, shuffle=True, num_workers=a.num_workers, pin_memory=True, drop_last=True)
-    val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=a.num_workers, pin_memory=True)
+    train_sampler = DistributedSampler(train_ds, shuffle=True) if world > 1 else None
+    val_sampler = DistributedSampler(val_ds, shuffle=False) if world > 1 else None
+    train_loader = DataLoader(
+        train_ds, batch_size=a.batch_size, shuffle=train_sampler is None, sampler=train_sampler,
+        num_workers=a.num_workers, pin_memory=True, drop_last=True,
+    )
+    val_loader = DataLoader(val_ds, batch_size=a.batch_size, shuffle=False, sampler=val_sampler, num_workers=a.num_workers, pin_memory=True)
     bbox_min, bbox_extent = train_ds.world_bounds()
     model = make_vae(T["grid"], T["x_range"], T["y_range"], T["z_range"]).to(device)
     head = BigHeadRoundShim(feat_dim=64, K=16, shape="aniso").to(device)
@@ -384,6 +490,9 @@ def main():
         train_ds.files, bb, n_near=700000, n_far=300000, max_eps=a.bg_init_eps, near_grid=0.0015, far_grid=0.004
     ).to(device)
     bank.max_scale = 0.2
+    if world > 1:
+        for t in bank.state_dict().values():  # data-derived init: broadcast once so every rank starts bit-identical
+            dist.broadcast(t, src=0)
     optimizer = torch.optim.AdamW(list(model.parameters()) + list(head.parameters()), lr=a.lr, weight_decay=0.0001)
     optimizer.add_param_group(dict(params=list(bank.parameters()), lr=0.002, weight_decay=0.0))
 
@@ -424,7 +533,15 @@ def main():
         obj_alpha=9.0 if full else 0.0,
         bbox_min=torch.as_tensor(bbox_min, device=device),
         bbox_extent=torch.as_tensor(bbox_extent, device=device),
+        rank=rank,
+        world=world,
+        train_sampler=train_sampler,
+        grad_flat=None,
     )
+    if world > 1:  # init was shared; training-time randomness (latent noise, subsampling, use_gt) diverges per rank
+        random.seed(a.seed + 7919 * rank)
+        np.random.seed(a.seed + 7919 * rank)
+        torch.manual_seed(a.seed + 7919 * rank)
     pa, pb = a.phase_a, a.phase_a + a.phase_b
     val = None
     for epoch in range(start, a.n_epochs):
@@ -434,27 +551,30 @@ def main():
         train = run_epoch(m, train_loader, train_frames, epoch, True, epoch >= pa, phase_b, chamfer, 0.1, hold, a.iters)
         if val is None or epoch % a.val_interval == 0 or epoch == a.n_epochs - 1:
             val = run_epoch(m, val_loader, val_frames, epoch, False, True, False, chamfer, 0.1, None, a.val_iters)
-        print(f"[ep {epoch}] train {train:.4f} val {val:.4f} lr {optimizer.param_groups[0]['lr']:.2e}", flush=True)
-        with open(out / "metrics.jsonl", "a") as f:
-            f.write(json.dumps(dict(epoch=epoch, train=train, val=val)) + "\n")
-        ck = dict(
-            model_state_dict=model.state_dict(),
-            seed_head_state_dict=head.state_dict(),
-            new_head=head.export_spec(),
-            bg_bank_state_dict=bank.state_dict(),
-            optimizer_state_dict=optimizer.state_dict(),
-            epoch=epoch,
-            best_val_loss=best,
-            pos_mean=pos_mean,
-            pos_std=pos_std,
-            args=dict(grid=T["grid"], x_range=T["x_range"], y_range=T["y_range"], z_range=T["z_range"], recipe=a.recipe),
-        )
-        torch.save(ck, out / "checkpoints" / "latest.pth")
-        if val < best:
-            best = ck["best_val_loss"] = val
-            torch.save(ck, out / "checkpoints" / "best.pth")
-        if (epoch + 1) % a.save_interval == 0:
-            torch.save(ck, out / "checkpoints" / f"model_{epoch}.pth")
+        if rank == 0:  # every rank holds identical state; only one writes
+            print(f"[ep {epoch}] train {train:.4f} val {val:.4f} lr {optimizer.param_groups[0]['lr']:.2e}", flush=True)
+            with open(out / "metrics.jsonl", "a") as f:
+                f.write(json.dumps(dict(epoch=epoch, train=train, val=val)) + "\n")
+            ck = dict(
+                model_state_dict=model.state_dict(),
+                seed_head_state_dict=head.state_dict(),
+                new_head=head.export_spec(),
+                bg_bank_state_dict=bank.state_dict(),
+                optimizer_state_dict=optimizer.state_dict(),
+                epoch=epoch,
+                best_val_loss=best,
+                pos_mean=pos_mean,
+                pos_std=pos_std,
+                args=dict(grid=T["grid"], x_range=T["x_range"], y_range=T["y_range"], z_range=T["z_range"], recipe=a.recipe),
+            )
+            torch.save(ck, out / "checkpoints" / "latest.pth")
+            if val < best:
+                best = ck["best_val_loss"] = val
+                torch.save(ck, out / "checkpoints" / "best.pth")
+            if (epoch + 1) % a.save_interval == 0:
+                torch.save(ck, out / "checkpoints" / f"model_{epoch}.pth")
+    if world > 1:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
